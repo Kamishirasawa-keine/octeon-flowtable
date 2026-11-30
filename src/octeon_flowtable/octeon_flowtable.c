@@ -1026,32 +1026,37 @@ static bool octeon_ft_ppp_wqe_csum_error(const struct cvmx_wqe *work)
 	       work->word2.s.err_code == CVMX_PIP_CHK_ERR;
 }
 
-/*
- * PPPoE session frames (ethertype 0x8864, optionally inside 1-2 802.1Q tags).
- * Parse the wire header independently of PIP's PPPoE classification.
- * Return -1 for other EtherTypes, 0 to punt PPPoE, 1 if consumed.
+/* Return the offset just past the inner EtherType, or zero for truncated
+ * or unsupported tag stacks. VIDs are only needed for session data.
  */
-static int octeon_ft_rx_pppoe(struct cvmx_wqe *work)
+static inline unsigned int octeon_ft_wire_type(const u8 *l2, unsigned int len,
+					      u16 *type)
 {
-	u8 *l2 = octeon_ft_pkt_data(work), *ph, *l3;
-	unsigned int len = work->word1.len, off = 2 * ETH_ALEN, avail, plen;
-	u16 vid[2] = { 0, 0 }, et, proto, sid;
-	int n = 0, ip_off;
+	unsigned int l2_len = ETH_HLEN;
 
-	if (len < off + 2)
+	if (len < l2_len)
 		return 0;
-	et = get_unaligned_be16(l2 + off);
-	while (et == ETH_P_8021Q) {
-		if (n == 2 || len < off + 6)
+	*type = get_unaligned_be16(l2 + l2_len - 2);
+	while (*type == ETH_P_8021Q) {
+		if (l2_len == ETH_HLEN + 2 * VLAN_HLEN || len < l2_len + VLAN_HLEN)
 			return 0;
-		vid[n++] = get_unaligned_be16(l2 + off + 2) & 0x0fff;
-		off += OCT_VLAN_HLEN;
-		et = get_unaligned_be16(l2 + off);
+		l2_len += VLAN_HLEN;
+		*type = get_unaligned_be16(l2 + l2_len - 2);
 	}
-	if (et != ETH_P_PPP_SES)
-		return -1;
-	ph = l2 + off + 2;
-	ip_off = off + 2 + OCT_PPPOE_HLEN;
+	return l2_len;
+}
+
+static int octeon_ft_rx_pppoe(struct cvmx_wqe *work, u8 *l2, unsigned int l2_len)
+{
+	u8 *ph = l2 + l2_len, *l3;
+	unsigned int len = work->word1.len, avail, plen;
+	u16 vid[2] = {}, proto, sid;
+	int n = (l2_len - ETH_HLEN) / VLAN_HLEN, ip_off = l2_len + OCT_PPPOE_HLEN;
+
+	if (n)
+		vid[0] = get_unaligned_be16(l2 + ETH_HLEN) & VLAN_VID_MASK;
+	if (n == 2)
+		vid[1] = get_unaligned_be16(l2 + ETH_HLEN + VLAN_HLEN) & VLAN_VID_MASK;
 	if (len < ip_off)
 		goto bad;
 	if (ph[0] != 0x11 || ph[1] != 0x00)		/* ver/type 1/1, session data */
@@ -1111,45 +1116,22 @@ bad:
 	return 0;
 }
 
-static bool octeon_ft_is_padt(const u8 *l2, unsigned int len)
+static void octeon_ft_note_padt(struct cvmx_wqe *work, const u8 *l2,
+			       unsigned int l2_len)
 {
-	unsigned int off = 2 * ETH_ALEN;
-	u16 et, sid;
-	int tags = 0;
+	unsigned int len = work->word1.len, port;
+	u16 sid;
 
-	if (len < ETH_HLEN || !is_valid_ether_addr(l2) ||
+	if (len < l2_len + sizeof(struct pppoe_hdr) || l2[l2_len] != 0x11 ||
+	    l2[l2_len + 1] != PADT_CODE || !is_valid_ether_addr(l2) ||
 	    !is_valid_ether_addr(l2 + ETH_ALEN))
-		return false;
-	et = get_unaligned_be16(l2 + off);
-	while (et == ETH_P_8021Q) {
-		if (tags++ == 2 || len < off + VLAN_HLEN + 2)
-			return false;
-		off += VLAN_HLEN;
-		et = get_unaligned_be16(l2 + off);
-	}
-	off += 2;
-	if (et != ETH_P_PPP_DISC || len < off + sizeof(struct pppoe_hdr) ||
-	    l2[off] != 0x11 || l2[off + 1] != PADT_CODE)
-		return false;
-	sid = get_unaligned_be16(l2 + off + 2);
-	return sid && sid != 0xffff && get_unaligned_be16(l2 + off + 4) <=
-		len - off - sizeof(struct pppoe_hdr);
-}
-
-static void octeon_ft_note_padt(struct cvmx_wqe *work)
-{
-	unsigned int len = work->word1.len, port = cvmx_wqe_get_port(work);
-	const u8 *l2;
-
-	if (port >= ARRAY_SIZE(octeon_ft_ppp_generation))
 		return;
-	if (work->word2.s.bufs == 1)
-		l2 = octeon_ft_pkt_data(work);
-	else if (!work->word2.s.bufs && len <= sizeof(work->packet_data))
-		l2 = work->packet_data;
-	else
+	sid = get_unaligned_be16(l2 + l2_len + 2);
+	if (!sid || sid == 0xffff || get_unaligned_be16(l2 + l2_len + 4) >
+	    len - l2_len - sizeof(struct pppoe_hdr))
 		return;
-	if (octeon_ft_is_padt(l2, len))
+	port = cvmx_wqe_get_port(work);
+	if (port < ARRAY_SIZE(octeon_ft_ppp_generation))
 		atomic64_inc(&octeon_ft_ppp_generation[port]);
 }
 
@@ -1159,13 +1141,18 @@ static int octeon_ft_rx(struct cvmx_wqe *work)
 	u16 vid0, vid1 = 0;
 	u8 *l2, *l3;
 	int ip_off, n_ig;
+	u16 type;
+	unsigned int l2_len;
 
-	/* Discovery is non-IP and may arrive in an inline WQE. */
-	if (work->word2.snoip.not_IP && !work->word2.snoip.rcv_error)
-		octeon_ft_note_padt(work);
-
-	/* Cheap rejects from the PIP-parsed WQE (no memory touch). */
 	if (work->word2.s.bufs != 1) {
+		/* Short discovery packets can be entirely inline in the WQE. */
+		if (!work->word2.s.bufs && work->word2.snoip.not_IP &&
+		    !work->word2.snoip.rcv_error &&
+		    work->word1.len <= sizeof(work->packet_data)) {
+			l2_len = octeon_ft_wire_type(work->packet_data, work->word1.len, &type);
+			if (l2_len && type == ETH_P_PPP_DISC)
+				octeon_ft_note_padt(work, work->packet_data, l2_len);
+		}
 		atomic_inc(&octeon_ft_r_bufs);
 		return 0;
 	}
@@ -1193,16 +1180,20 @@ static int octeon_ft_rx(struct cvmx_wqe *work)
 		}
 	}
 
+	l2 = octeon_ft_pkt_data(work);
 	/* CN70XX may classify the inner IP; do not use not_IP as the only gate. */
 	if (!work->word2.snoip.rcv_error &&
 	    (work->word2.snoip.not_IP ||
 	     (octeon_ft_cn70xx &&
 	      (atomic_read(&octeon_ft_ppp_rx_rules) ||
 	       atomic_read(&octeon_ft_ppp_tx_rules))))) {
-		int ret = octeon_ft_rx_pppoe(work);
-
-		if (ret >= 0)
-			return ret;
+		l2_len = octeon_ft_wire_type(l2, work->word1.len, &type);
+		if (!l2_len)
+			return 0;
+		if (type == ETH_P_PPP_SES)
+			return octeon_ft_rx_pppoe(work, l2, l2_len);
+		if (type == ETH_P_PPP_DISC && work->word2.snoip.not_IP)
+			octeon_ft_note_padt(work, l2, l2_len);
 	}
 
 	/* L4_error: PIP flagged a malformed L4 (truncated TCP/UDP header, UDP
@@ -1218,7 +1209,6 @@ static int octeon_ft_rx(struct cvmx_wqe *work)
 		return 0;
 	}
 
-	l2 = octeon_ft_pkt_data(work);
 	ip_off = work->word2.s.ip_offset;	/* PIP counts every 802.1Q tag */
 	n_ig = octeon_ft_n_ingress_tags(work);
 	/* L3 must sit exactly past the L2 header + n_ig tags. Anything else
